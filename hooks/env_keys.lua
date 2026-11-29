@@ -1,11 +1,8 @@
 --- Configures environment variables for the installed Vite+ version.
 --- Documentation: https://mise.jdx.dev/tool-plugin-development.html#envkeys-hook
 ---
---- mise owns PATH: each folder gets the vp its mise config selects. Vite+'s first
---- run would otherwise put its own shim directory first in the shell profile, with
---- shims linked to whichever version ran setup, so `vp` would ignore the folder's
---- version and break when that version is uninstalled. These variables apply only
---- while this tool is active, and only Vite+ reads them.
+--- mise owns PATH, so each folder gets the vp its mise config selects. The VP_*
+--- variables shape Vite+'s first-run setup; only Vite+ reads them.
 --- @param ctx EnvKeysCtx
 --- @return EnvKey[]
 function PLUGIN:EnvKeys(ctx)

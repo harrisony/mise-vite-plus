@@ -1,736 +1,866 @@
----
-description: "Write a Lua plugin that lists, downloads, verifies and sets up the versions of one tool."
----
+# Tool Plugin Development
 
-# Tool plugins
+::: tip
+The [mise-tool-plugin-template](https://github.com/jdx/mise-tool-plugin-template) provides a ready-to-use starting point with LuaCATS type definitions, stylua formatting, and hk linting pre-configured.
+:::
 
-A tool plugin is a set of Lua hooks that tells mise how to list a tool's
-versions, download and verify one, and set up its environment. Write one when
-no [backend](/dev-tools/backends/) can install the tool; for a family of tools,
-write a [backend plugin](/backend-plugin-development.html) instead.
+Tool plugins use a hook-based architecture to manage individual tools. They are compatible with the standard vfox ecosystem and are perfect for tools that need complex installation logic, environment configuration, or legacy file parsing.
 
-A tool plugin can download archives, build from source, set environment
-variables and read version files such as `.example-version`. Tool plugins use
-the same hooks as [vfox](https://vfox.dev) plugins and run on mise's built-in
-Lua 5.1. If you also publish for the vfox CLI, test there too; see
-[Differences from vfox](#differences-from-vfox).
+## What are Tool Plugins?
 
-## Quick start {#quick-start}
+Tool plugins use traditional hook functions to manage a single tool. They provide:
 
-Create a repository from the
-[tool plugin template](https://github.com/jdx/mise-tool-plugin-template), either
-with **Use this template** on GitHub or with the GitHub CLI:
+- **Standard vfox Compatibility**: Works with both mise and vfox
+- **Complex Installation Logic**: Handle source compilation, custom builds, and complex setups
+- **Environment Configuration**: Set up complex environment variables beyond just PATH
+- **Legacy File Support**: Parse version files from other tools (`.nvmrc`, `.tool-version`, etc.)
+- **Cross-Platform Support**: Works on Windows, macOS, and Linux
 
-```sh
-gh repo create mise-example --template jdx/mise-tool-plugin-template --public --clone
+## Plugin Architecture
+
+Tool plugins are implemented in Lua (version 5.1 at the moment). They use a hook-based architecture with specific functions for different lifecycle events:
+
+```mermaid
+graph TD
+    A[User Request] --> B[mise CLI]
+    B --> C[Tool Plugin]
+
+    C --> D[Available Hook<br/>List Versions]
+    C --> E[PreInstall Hook<br/>Download]
+    C --> F[PostInstall Hook<br/>Setup]
+    C --> G[EnvKeys Hook<br/>Configure]
+
+    subgraph "Plugin Files"
+        H[metadata.lua]
+        I[hooks/available.lua]
+        J[hooks/pre_install.lua]
+        K[hooks/env_keys.lua]
+        L[hooks/post_install.lua]
+    end
+
+    style C fill:#e1f5fe
+    style D fill:#e8f5e8
+    style E fill:#e8f5e8
+    style F fill:#e8f5e8
+    style G fill:#e8f5e8
 ```
 
-A tool plugin has this layout:
+## Hook Functions
 
-```text
-mise-example/
-├── metadata.lua                    # name, version, version files, dependencies
-├── hooks/
-│   ├── available.lua               # required: list versions
-│   ├── pre_install.lua             # required: describe the download
-│   ├── env_keys.lua                # required: set the environment
-│   ├── post_install.lua            # optional: finish the install
-│   ├── mise_install_satisfied.lua  # optional: check an install against its options
-│   ├── pre_uninstall.lua           # optional: clean up before removal
-│   └── parse_legacy_file.lua       # optional: read idiomatic version files
-└── lib/                            # optional: modules for require()
+### Required Hooks
+
+These hooks must be implemented for a functional plugin:
+
+#### Available Hook
+
+Lists all available versions of the tool:
+
+```lua
+-- hooks/available.lua
+function PLUGIN:Available(ctx)
+    local args = ctx.args  -- User arguments
+
+    -- Return array of available versions
+    return {
+        {
+            version = "20.0.0",
+            note = "Latest"
+        },
+        {
+            version = "18.18.0",
+            note = "LTS",
+            addition = {
+                {
+                    name = "npm",
+                    version = "9.8.1"
+                }
+            }
+        }
+    }
+end
 ```
 
-Link your working copy under the name users type, then try it in an empty
-project:
+##### Rolling Releases
 
-```sh
-mise plugins link example ./mise-example
-mise ls-remote example
-mise use example@1.10.0
-mise exec -- example --version
+For tools that have rolling releases like "nightly" or "stable" where the version string stays the same but the content changes, you can mark versions as rolling and provide a checksum for update detection:
+
+```lua
+function PLUGIN:Available(ctx)
+    return {
+        {
+            version = "nightly",
+            note = "Latest development build",
+            rolling = true,  -- Mark as rolling release
+            checksum = "abc123..."  -- SHA256 of the release asset
+        },
+        {
+            version = "stable",
+            note = "Latest stable release",
+            rolling = true,
+            checksum = "def456..."
+        },
+        {
+            version = "1.0.0",
+            note = "Fixed release"
+            -- No rolling or checksum needed for fixed versions
+        }
+    }
+end
 ```
 
-## Complete example {#complete-example}
+When `rolling = true` is set:
 
-This plugin installs a CLI named `example` whose publisher lists its releases,
-newest first, in `releases.json` and puts each release's archives and a
-`SHA256SUMS` file in a directory named after the version:
+- `mise upgrade` will check if the checksum has changed to detect updates
+- `mise upgrade --bump` will preserve the version name (e.g., "nightly") instead of converting it to a semver
 
-```text
-https://downloads.example.com/example/releases.json
-https://downloads.example.com/example/1.10.0/example-1.10.0-linux-x64.tar.gz
-https://downloads.example.com/example/1.10.0/SHA256SUMS
+The checksum should be the SHA256 hash of the release asset for the user's platform. See the [vfox-neovim plugin](https://github.com/mise-plugins/vfox-neovim) for a complete example.
+
+#### PreInstall Hook
+
+Handles pre-installation logic and returns download information:
+
+```lua
+-- hooks/pre_install.lua
+function PLUGIN:PreInstall(ctx)
+    local version = ctx.version
+    local runtimeVersion = ctx.runtimeVersion
+
+    -- Determine download URL and checksums
+    local url = "https://nodejs.org/dist/v" .. version .. "/node-v" .. version .. "-linux-x64.tar.gz"
+
+    return {
+        version = version,
+        url = url,
+        sha256 = "abc123...",  -- Optional checksum
+        note = "Installing Node.js " .. version,
+        -- Optional attestation metadata, choose a verification type
+        attestation = {
+            -- GitHub
+            github_owner = "ownername"
+            github_repo = "reponame"
+            -- Cosign
+            cosign_sig_or_bundle_path = "/path/to/sig/or/bundle/file"
+            -- SLSA
+            slsa_provenance_path = "/path/to/provenance/file"
+        },
+        -- Additional files can be specified
+        addition = {
+            {
+                name = "npm",
+                url = "https://registry.npmjs.org/npm/-/npm-" .. npm_version .. ".tgz"
+            }
+        }
+    }
+end
 ```
 
-```lua [metadata.lua]
+#### EnvKeys Hook
+
+Configures environment variables for the installed tool:
+
+```lua
+-- hooks/env_keys.lua
+function PLUGIN:EnvKeys(ctx)
+    local mainPath = ctx.path
+    local runtimeVersion = ctx.runtimeVersion
+    local sdkInfo = ctx.sdkInfo['nodejs']
+    local path = sdkInfo.path
+    local version = sdkInfo.version
+    local name = sdkInfo.name
+
+    return {
+        {
+            key = "NODE_HOME",
+            value = mainPath
+        },
+        {
+            key = "PATH",
+            value = mainPath .. "/bin"
+        },
+        -- Multiple PATH entries are automatically merged
+        {
+            key = "PATH",
+            value = mainPath .. "/lib/node_modules/.bin"
+        }
+    }
+end
+```
+
+### Optional Hooks
+
+These hooks provide additional functionality:
+
+#### PostInstall Hook
+
+Performs additional setup after installation:
+
+```lua
+-- hooks/post_install.lua
+function PLUGIN:PostInstall(ctx)
+    local rootPath = ctx.rootPath
+    local runtimeVersion = ctx.runtimeVersion
+    local sdkInfo = ctx.sdkInfo['nodejs']
+    local path = sdkInfo.path
+    local version = sdkInfo.version
+
+    -- Compile native modules, set permissions, etc.
+    local result = os.execute("chmod +x " .. path .. "/bin/*")
+    if result ~= 0 then
+        error("Failed to set permissions")
+    end
+
+    -- No return value needed
+end
+```
+
+#### PreUse Hook
+
+Modifies version before use:
+
+```lua
+-- hooks/pre_use.lua
+function PLUGIN:PreUse(ctx)
+    local version = ctx.version
+    local previousVersion = ctx.previousVersion
+    local installedSdks = ctx.installedSdks
+    local cwd = ctx.cwd
+    local scope = ctx.scope  -- global/project/session
+
+    -- Optionally modify the version
+    if version == "latest" then
+        version = "20.0.0"  -- Resolve to specific version
+    end
+
+    return {
+        version = version
+    }
+end
+```
+
+#### ParseLegacyFile Hook
+
+Parses version files from other tools:
+
+```lua
+-- hooks/parse_legacy_file.lua
+function PLUGIN:ParseLegacyFile(ctx)
+    local filename = ctx.filename
+    local filepath = ctx.filepath
+    local versions = ctx:getInstalledVersions()
+
+    -- Read and parse the file
+    local file = require("file")
+    local content = file.read(filepath)
+    local version = content:match("v?([%d%.]+)")
+
+    return {
+        version = version
+    }
+end
+```
+
+## Creating a Tool Plugin
+
+### Using the Template Repository
+
+The easiest way to create a new tool plugin is to use the [mise-tool-plugin-template](https://github.com/jdx/mise-tool-plugin-template) repository as a starting point:
+
+```bash
+# Clone the template
+git clone https://github.com/jdx/mise-tool-plugin-template my-tool-plugin
+cd my-tool-plugin
+
+# Remove the template's git history and start fresh
+rm -rf .git
+git init
+
+# Customize the plugin for your tool
+# Edit metadata.lua, hooks/*.lua files, etc.
+```
+
+The template includes:
+
+- Pre-configured plugin structure with all required hooks
+- Example implementations with comments
+- Linting configuration (`.luacheckrc`, `stylua.toml`)
+- Testing setup with mise tasks
+- GitHub Actions workflow for CI
+
+### 1. Plugin Structure
+
+Create a directory with this structure (or use the template above):
+
+```
+my-tool-plugin/
+├── metadata.lua          # Plugin metadata and configuration
+├── hooks/               # Hook functions directory
+│   ├── available.lua    # List available versions [required]
+│   ├── pre_install.lua  # Pre-installation hook [required]
+│   ├── env_keys.lua     # Environment configuration [required]
+│   ├── post_install.lua # Post-installation hook [optional]
+│   ├── pre_use.lua      # Pre-use hook [optional]
+│   └── parse_legacy_file.lua # Legacy file parser [optional]
+├── lib/                 # Shared library code [optional]
+│   └── helper.lua       # Helper functions
+└── test/               # Test scripts [optional]
+    └── test.sh
+```
+
+### 2. metadata.lua
+
+Configure plugin metadata and legacy file support:
+
+```lua
+-- metadata.lua
 PLUGIN = {
-    name = "example",
-    version = "0.1.0",
-    description = "Install the example CLI",
-    legacyFilenames = { ".example-version" },
+    name = "nodejs",
+    version = "1.0.0",
+    description = "Node.js runtime environment",
+    author = "Plugin Author",
+
+    -- Legacy version files this plugin can parse
+    legacyFilenames = {
+        '.nvmrc',
+        '.node-version'
+    }
 }
 ```
 
-```lua [lib/release.lua]
+### 3. Helper Libraries
+
+Create shared functions in the `lib/` directory:
+
+```lua
+-- lib/helper.lua
 local M = {}
 
-M.base_url = "https://downloads.example.com/example"
-
--- The publisher names macOS "macos" and x86-64 "x64"; RUNTIME says
--- "darwin" and "amd64". Map only the platforms the publisher builds for.
-function M.asset_name(version)
-    local os_names = { darwin = "macos", linux = "linux", windows = "windows" }
-    local arch_names = { amd64 = "x64", arm64 = "arm64" }
-    local os_name = os_names[RUNTIME.osType] or error("unsupported OS: " .. RUNTIME.osType)
-    local arch = arch_names[RUNTIME.archType] or error("unsupported architecture: " .. RUNTIME.archType)
-    return "example-" .. version .. "-" .. os_name .. "-" .. arch .. ".tar.gz"
+function M.get_arch()
+    -- Use the RUNTIME object provided by vfox/mise
+    local arch = RUNTIME.archType
+    if arch == "amd64" then
+        return "x64"
+    elseif arch == "386" then
+        return "x86"
+    elseif arch == "arm64" then
+        return "arm64"
+    else
+        return arch  -- return as-is for other architectures
+    end
 end
 
--- Find one file's SHA-256 in a SHA256SUMS body. Compare names exactly:
--- "." and "-" are pattern characters, so line:match(filename) is not exact.
-function M.find_checksum(body, filename)
-    for line in body:gmatch("[^\r\n]+") do
-        local digest, name = line:match("^(%x+)%s+%*?(.+)$")
-        if name == filename and #digest == 64 then
-            return digest
-        end
+function M.get_os()
+    -- Use the RUNTIME object provided by vfox/mise
+    local os = RUNTIME.osType
+    if os == "Windows" then
+        return "win"
+    elseif os == "Darwin" then
+        return "darwin"
+    else
+        return "linux"
     end
-    error("no SHA-256 for " .. filename)
+end
+
+function M.get_platform()
+    return M.get_os() .. "-" .. M.get_arch()
 end
 
 return M
 ```
 
-```lua [hooks/available.lua]
-local http = require("http")
-local json = require("json")
-local release = require("release")
+## Real-World Example: vfox-nodejs
 
+Here's a complete example based on the vfox-nodejs plugin that demonstrates all the concepts:
+
+### Available Hook Example
+
+```lua
+-- hooks/available.lua
 function PLUGIN:Available(ctx)
-    local resp = http.get({ url = release.base_url .. "/releases.json" })
-    if resp.status_code ~= 200 then
-        error("fetching releases.json failed: HTTP " .. resp.status_code)
+    local http = require("http")
+    local json = require("json")
+
+    -- Fetch versions from Node.js API
+    local resp, err = http.get({
+        url = "https://nodejs.org/dist/index.json"
+    })
+
+    if err ~= nil then
+        error("Failed to fetch versions: " .. err)
     end
+
+    local versions = json.decode(resp.body)
     local result = {}
-    -- releases.json lists the newest release first; keep that order
-    for _, r in ipairs(json.decode(resp.body)) do
-        table.insert(result, { version = r.version })
+
+    for i, v in ipairs(versions) do
+        local version = v.version:gsub("^v", "")  -- Remove 'v' prefix
+        local note = nil
+
+        if v.lts then
+            note = "LTS"
+        end
+
+        table.insert(result, {
+            version = version,
+            note = note,
+            addition = {
+                {
+                    name = "npm",
+                    version = v.npm
+                }
+            }
+        })
     end
+
     return result
 end
 ```
 
-```lua [hooks/pre_install.lua]
-local http = require("http")
-local release = require("release")
-
-function PLUGIN:PreInstall(ctx)
-    local dir = release.base_url .. "/" .. ctx.version .. "/"
-    local filename = release.asset_name(ctx.version)
-    local sums = http.get({ url = dir .. "SHA256SUMS" })
-    if sums.status_code ~= 200 then
-        error("fetching SHA256SUMS failed: HTTP " .. sums.status_code)
-    end
-    return {
-        version = ctx.version,
-        url = dir .. filename,
-        sha256 = release.find_checksum(sums.body, filename),
-    }
-end
-```
-
-```lua [hooks/env_keys.lua]
-function PLUGIN:EnvKeys(ctx)
-    local file = require("file")
-    return {
-        { key = "EXAMPLE_HOME", value = ctx.path },
-        { key = "PATH", value = file.join_path(ctx.path, "bin") },
-    }
-end
-```
-
-`mise use example@1.10.0` calls `Available` to resolve the request, then
-`PreInstall`. mise downloads the archive, checks it against the SHA-256,
-extracts it into the install directory and calls `EnvKeys` to put `bin` on
-`PATH` and set `EXAMPLE_HOME`. `mise ls-remote example` lists the versions
-oldest first.
-
-## How mise runs a tool plugin {#plugin-architecture}
-
-```mermaid
-flowchart LR
-    A[Available: list versions] --> B[Resolve a version]
-    B --> C[PreInstall: describe the download]
-    C --> D[mise: download, verify, extract]
-    D --> E[PostInstall: optional setup]
-    E --> F[EnvKeys: return environment]
-```
-
-`Available`, `PreInstall` and `PostInstall` run only while mise lists or installs
-versions. `EnvKeys` runs when mise builds the environment for an installed
-version. mise caches its result for each version and set of options, so keep it
-fast and free of side effects.
-
-Hooks can use the `http`, `json`, `file`, `archiver`, `cmd` and other modules
-in the [Plugin Lua reference](/plugin-lua-modules.html), and the
-[`RUNTIME`](/plugin-lua-modules.html#runtime) global that describes the
-platform.
-
-## Hooks {#hook-functions}
-
-| Hook                   | File                               | Required | mise calls it                                                     |
-| ---------------------- | ---------------------------------- | -------- | ----------------------------------------------------------------- |
-| `Available`            | `hooks/available.lua`              | yes      | to list versions (`mise ls-remote`, resolving `latest` or `1.10`) |
-| `PreInstall`           | `hooks/pre_install.lua`            | yes      | to get the download for one version                               |
-| `EnvKeys`              | `hooks/env_keys.lua`               | yes      | to build the environment for an installed version                 |
-| `PostInstall`          | `hooks/post_install.lua`           | no       | after the download is extracted                                   |
-| `MiseInstallSatisfied` | `hooks/mise_install_satisfied.lua` | no       | to check an installed version against its options                 |
-| `PreUninstall`         | `hooks/pre_uninstall.lua`          | no       | before mise removes an installed version                          |
-| `ParseLegacyFile`      | `hooks/parse_legacy_file.lua`      | no       | to read a version file listed in `legacyFilenames`                |
-
-A hook fails by raising an error with `error()`. mise stops and shows the
-message, except where a hook's section below says otherwise.
-
-### Available {#available-hook}
-
-| `ctx` field | Value                        |
-| ----------- | ---------------------------- |
-| `args`      | Always an empty list in mise |
-
-Return a list of tables, newest first, ordered by the publisher's release
-policy:
-
-| Field        | Required | Value                                                              |
-| ------------ | -------- | ------------------------------------------------------------------ |
-| `version`    | yes      | The version string, unchanged apart from a documented prefix       |
-| `rolling`    | no       | `true` for a channel whose contents change, such as `nightly`      |
-| `checksum`   | no       | For a rolling channel, the SHA-256 of the current platform's asset |
-| `created_at` | no       | When the version was released, as an RFC 3339 timestamp            |
-
-mise reverses the list into its own oldest-first order. `BackendListVersions` in
-a backend plugin returns oldest first instead. `Available` receives no tool
-options, so the version list cannot depend on them.
-
-#### Release dates {#release-dates}
-
-Return `created_at` when the publisher's index says when a version was
-released, such as `created_at = "2026-01-31T12:00:00Z"`. mise uses it for
-[`minimum_release_age`](/configuration/settings.html#minimum_release_age) and
-`--before`: a version with no date, or one mise cannot parse as RFC 3339, is
-treated as undated, and an undated version is never hidden by a cutoff. If the
-publisher exposes dates, return them, or the cooldown silently lets new releases
-through.
-
-#### Rolling releases {#rolling-releases}
-
-For a channel whose contents change without its name changing, return
-`rolling = true` and the checksum of the asset it currently points to:
-
-```lua [hooks/available.lua]
-function PLUGIN:Available(ctx)
-    return {
-        -- nightly_sha256() is your own helper that reads the publisher's
-        -- checksum for this platform's nightly asset
-        { version = "nightly", rolling = true, checksum = nightly_sha256() },
-        { version = "1.10.0" },
-    }
-end
-```
-
-`mise upgrade` and `mise outdated` compare this checksum with the `sha256` that
-`PreInstall` returned when the channel was installed, so both hooks must report
-the same SHA-256 of the current platform's asset. If `PreInstall` returns no
-`sha256`, the channel is always reported as outdated. If `Available` returns no
-checksum, mise cannot tell that the channel changed. `mise upgrade --bump` keeps
-the channel name.
-
-### PreInstall {#preinstall-hook}
-
-| `ctx` field | Value                                                 |
-| ----------- | ----------------------------------------------------- |
-| `version`   | The resolved version to install, such as `"1.10.0"`   |
-| `options`   | The tool's options; see [Tool options](#tool-options) |
-
-Return a table:
-
-| Field                | Required | Value                                                                          |
-| -------------------- | -------- | ------------------------------------------------------------------------------ |
-| `version`            | yes      | The version, normally `ctx.version`                                            |
-| `url`                | no       | The file to download                                                           |
-| `sha256` or `sha512` | no       | The file's checksum; return one with every `url`                               |
-| `sha1` or `md5`      | no       | Weaker checksums, also checked                                                 |
-| `attestation`        | no       | A signature or provenance to verify; see [Verify downloads](#verify-downloads) |
-| `headers`            | no       | Request headers for the download, such as a token                              |
-
-mise downloads `url`, checks every checksum and attestation you return, and
-extracts the file into the install directory. It extracts `.tar.gz`, `.tgz`,
-`.tar.xz`, `.txz`, `.tar.bz2`, `.tbz2`, `.tbz` and `.zip` archives, and when an
-archive holds a single top-level directory, that directory's contents become
-the install directory. An archive with a symlink that leads out of the install
-directory is rejected. Any other file is moved into the install directory and
-marked executable. Without a `url`, mise downloads nothing and `PostInstall`
-does the install, as in a build from source.
-
-mise also calls `PreInstall` to record download URLs in `mise.lock` for other
-platforms. `RUNTIME` then describes the target platform, so build the URL from
-`RUNTIME` and do not probe the host or install anything in this hook.
-
-#### Authenticated downloads {#authenticated-downloads}
-
-When the artifact needs a token, return a `headers` table next to `url`:
+### PreInstall Hook Example
 
 ```lua
+-- hooks/pre_install.lua
 function PLUGIN:PreInstall(ctx)
-    return {
-        version = ctx.version,
-        url = "https://api.github.com/repos/acme/dist/releases/assets/12345",
-        sha256 = sha256,
-        headers = {
-            Accept = "application/octet-stream",
-            Authorization = "Bearer " .. token,
-        },
-    }
-end
-```
+    local version = ctx.version
 
-mise sends the headers only to the origin (scheme, host and port) of `url`. It
-drops them when a redirect leads to another origin, which is what signed
-storage URLs such as GitHub's need. A mirror configured with
-[`url_replacements`](/url-replacements.html) never receives them. A `headers`
-`Authorization` wins over netrc and the automatic GitHub token. Header values
-are kept out of debug output, and headers are not recorded in `mise.lock`. mise
-downloads the file with these headers, so checksums, retries and `mise lock`
-keep working.
-
-#### Verify downloads {#verify-downloads}
-
-Return `sha256` or `sha512` for every URL. mise also checks `sha1` and `md5`,
-but only SHA-256 and SHA-512 are strong enough to stand in for an attestation
-that `mise.lock` recorded. A checksum fetched from the same server as the
-download catches a corrupted file, not a compromised server; a signature or
-attestation does.
-
-When the publisher signs its releases, return an `attestation` table as well.
-mise verifies it during the install and records the method in `mise.lock`, so a
-later install that cannot verify the same way fails instead of downgrading:
-
-```lua
-return {
-    version = ctx.version,
-    url = url,
-    sha256 = sha256,
-    attestation = {
-        github_owner = "your-org",
-        github_repo = "example",
-        -- optional: accept only artifacts built by this workflow
-        github_signer_workflow = "your-org/example/.github/workflows/release.yml",
-    },
-}
-```
-
-| Fields                                                                                                                                        | Verifies                                                                                                                                              |
-| --------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `github_owner`, `github_repo`, optional `github_signer_workflow`                                                                              | A GitHub artifact attestation. Users need `MISE_GITHUB_TOKEN` or `GITHUB_TOKEN` in the environment; without one the install fails.                    |
-| `cosign_sig_or_bundle_path`, `cosign_public_key_path`                                                                                         | A cosign signature made with a key.                                                                                                                   |
-| `cosign_sig_or_bundle_path`, `cosign_certificate_identity` or `cosign_certificate_identity_regexp`, optional `cosign_certificate_oidc_issuer` | A keyless cosign signature. The identity is required, because any GitHub Actions workflow can get a valid Fulcio certificate.                         |
-| `slsa_provenance_path`, `slsa_signer_identity`, `slsa_signer_issuer`, optional `slsa_min_level`, `slsa_source_repository`, `slsa_source_tag`  | SLSA provenance. `slsa_signer_identity` is the exact certificate subject URI, including the workflow ref. mise skips SLSA without both signer fields. |
-
-The workflow run that made SLSA provenance must belong to the repository that
-holds the `slsa_signer_identity` workflow. When the publisher signs with a
-reusable workflow from another repository, such as
-`slsa-framework/slsa-github-generator`, set `slsa_source_repository` to the
-publisher's `owner/repo`: that workflow has the same identity in every
-repository that calls it.
-
-Set `slsa_source_tag` to the git tag this version's release was built from,
-such as `v1.2.3`. mise then rejects provenance built from any other ref, so an
-older release's provenance cannot pass for this one. Without it, mise does not
-check the ref.
-
-### EnvKeys {#envkeys-hook}
-
-| `ctx` field | Value                                                 |
-| ----------- | ----------------------------------------------------- |
-| `path`      | The install directory                                 |
-| `version`   | The installed version                                 |
-| `main`      | `{ name, version, path }` for this install            |
-| `sdkInfo`   | The same table, keyed by the plugin name              |
-| `options`   | The tool's options; see [Tool options](#tool-options) |
-
-Return a list of `{ key = ..., value = ... }` tables. Return each `PATH`
-directory as its own entry, not a full `PATH`; mise joins repeated keys with the
-platform's path separator. If you return no `PATH` entry, mise adds the install
-directory's `bin`.
-
-Executables are often in `bin` on Linux and macOS but at the top of the archive
-on Windows:
-
-```lua [hooks/env_keys.lua]
-function PLUGIN:EnvKeys(ctx)
-    local file = require("file")
-    local bin = RUNTIME.osType == "windows" and ctx.path or file.join_path(ctx.path, "bin")
-    return {
-        { key = "EXAMPLE_HOME", value = ctx.path },
-        { key = "PATH", value = bin },
-    }
-end
-```
-
-Return only the variables the tool needs. A variable such as `LD_LIBRARY_PATH`
-affects every program started in the environment. For variables that do not
-belong to a tool version, write an [environment plugin](/env-plugin-development.html).
-
-#### Caching {#envkeys-caching}
-
-mise caches the result of `EnvKeys` for each installed version and set of
-options, because it builds the environment at every shell prompt. It runs the
-hook again when:
-
-- the install directory, the plugin or mise's data directory changes;
-- a variable the hook read with `os.getenv` has a different value;
-- a file the hook named with [`mise.cache.watch_files`](/plugin-lua-modules.html#cache-module)
-  changes, appears or goes away.
-
-mise doesn't see files the hook reads or commands it runs, so name the files
-the result depends on. Call [`mise.cache.disable`](/plugin-lua-modules.html#cache-module)
-if the hook must run every time. This hook activates a virtualenv when the
-current directory has a `Pipfile`, and runs again when `Pipfile.lock` changes:
-
-```lua [hooks/env_keys.lua]
-function PLUGIN:EnvKeys(ctx)
-    local file = require("file")
-    local keys = { { key = "PATH", value = file.join_path(ctx.path, "bin") } }
-    local cwd = os.getenv("PWD")
-    local lock = file.join_path(cwd, "Pipfile.lock")
-    local ok, cache = pcall(require, "mise.cache")
-    if ok then
-        cache.watch_files({ lock })
+    -- Determine platform using RUNTIME object
+    local arch_token
+    if RUNTIME.archType == "amd64" then
+        arch_token = "x64"
+    elseif RUNTIME.archType == "386" then
+        arch_token = "x86"
+    elseif RUNTIME.archType == "arm64" then
+        arch_token = "arm64"
+    else
+        arch_token = RUNTIME.archType
     end
-    if file.exists(lock) then
-        table.insert(keys, { key = "VIRTUAL_ENV", value = file.join_path(cwd, ".venv") })
+    local os_token
+    if RUNTIME.osType == "Windows" then
+        os_token = "win"
+    elseif RUNTIME.osType == "Darwin" then
+        os_token = "darwin"
+    else
+        os_token = "linux"
     end
-    return keys
-end
-```
+    local platform = os_token .. "-" .. arch_token
+    local extension = (RUNTIME.osType == "Windows") and "zip" or "tar.gz"
 
-`mise.cache` is a mise addition, so load it with `pcall` if the plugin also
-runs on the vfox CLI.
+    -- Build download URL
+    local filename = "node-v" .. version .. "-" .. platform .. "." .. extension
+    local url = "https://nodejs.org/dist/v" .. version .. "/" .. filename
 
-### PostInstall {#postinstall-hook}
+    -- Fetch checksum
+    local http = require("http")
+    local shasums_url = "https://nodejs.org/dist/v" .. version .. "/SHASUMS256.txt"
+    local resp, err = http.get({ url = shasums_url })
 
-| `ctx` field      | Value                                                                     |
-| ---------------- | ------------------------------------------------------------------------- |
-| `rootPath`       | The install directory                                                     |
-| `runtimeVersion` | The resolved version being installed, the same as `sdkInfo[name].version` |
-| `sdkInfo`        | `{ name, version, path }` for this install, keyed by the plugin name      |
-| `options`        | The tool's options; see [Tool options](#tool-options)                     |
-
-`PostInstall` returns nothing. mise calls it after it extracts the download, or
-instead of a download when `PreInstall` returns no `url`:
-
-```lua [hooks/post_install.lua]
-function PLUGIN:PostInstall(ctx)
-    local file = require("file")
-    if not file.exists(file.join_path(ctx.rootPath, "bin", "example")) then
-        error("expected bin/example in the archive")
-    end
-end
-```
-
-To build from source, compile here, not in `PreInstall`. Declare the compilers
-and libraries the build needs in [`systemDependencies`](#system-dependencies),
-run commands with `cmd.exec` and its `cwd` option, and pass paths as quoted
-arguments or environment variables. Say in your README whether the build needs
-a POSIX shell: `nproc`, `chmod` and `./configure` do not work on Windows.
-
-### MiseInstallSatisfied {#miseinstallsatisfied-hook}
-
-| `ctx` field | Value                                                       |
-| ----------- | ----------------------------------------------------------- |
-| `path`      | The install directory                                       |
-| `version`   | The installed version                                       |
-| `options`   | The current tool options; see [Tool options](#tool-options) |
-
-Some tools keep install state that depends on tool options, such as add-on
-components that `PostInstall` installs. Without this hook, mise treats a version
-as installed once its directory exists, so a changed option has no effect until
-the user runs `mise install --force`, which downloads the tool again.
-
-`MiseInstallSatisfied` reports whether an installed version still matches the
-request. mise calls it whenever it decides whether a tool needs installing,
-including `mise install` and auto-install, so inspect files under `ctx.path`
-rather than running the tool or making network requests:
-
-```lua [hooks/mise_install_satisfied.lua]
-function PLUGIN:MiseInstallSatisfied(ctx)
-    local file = require("file")
-    for _, name in ipairs(ctx.options.components or {}) do
-        if not file.exists(file.join_path(ctx.path, "components", name)) then
-            return { satisfied = false, reason = "missing component " .. name }
+    local sha256 = nil
+    if err == nil then
+        -- Extract SHA256 for our file
+        for line in resp.body:gmatch("[^\n]+") do
+            if line:match(filename) then
+                sha256 = line:match("^(%w+)")
+                break
+            end
         end
     end
-    return { satisfied = true }
+
+    return {
+        version = version,
+        url = url,
+        sha256 = sha256,
+        note = "Installing Node.js " .. version .. " (" .. platform .. ")"
+    }
 end
 ```
 
-Return `{ satisfied = false, reason = "..." }` or `false` when the install needs
-updating, and `{ satisfied = true }`, `true` or nothing when it does not. On
-`false`, mise runs `PostInstall` again on the existing install, without
-`PreInstall`, a download or removing the install directory, so `PostInstall`
-must be safe to run twice. After that and the tool's `postinstall` command, mise
-calls `MiseInstallSatisfied` again and fails with `reason` if the install still
-does not match. The install stays in place either way, and
-`mise install --force` still reinstalls from scratch.
+### EnvKeys Hook Example
 
-`reason` appears in debug output (`MISE_DEBUG=1`). If the hook raises an error,
-mise warns and treats the install as current, so a broken check cannot trigger
-work on every command.
+```lua
+-- hooks/env_keys.lua
+function PLUGIN:EnvKeys(ctx)
+    local mainPath = ctx.path
+    local os_type = RUNTIME.osType
 
-### PreUninstall {#preuninstall-hook}
+    local env_vars = {
+        {
+            key = "NODE_HOME",
+            value = mainPath
+        },
+        {
+            key = "PATH",
+            value = mainPath .. "/bin"
+        }
+    }
 
-| `ctx` field | Value                                                   |
-| ----------- | ------------------------------------------------------- |
-| `main`      | `{ name, version, path }` for the install being removed |
-| `sdkInfo`   | The same table, keyed by the plugin name                |
-
-mise calls `PreUninstall` before it removes an installed version, in
-`mise uninstall`, `mise upgrade` and `mise prune`. Use it to undo changes the
-plugin made outside the install directory; the directory still exists while the
-hook runs. The hook returns nothing and receives no tool options. If it raises
-an error, mise stops and keeps the install directory, so the user can retry.
-
-```lua [hooks/pre_uninstall.lua]
-function PLUGIN:PreUninstall(ctx)
-    -- PostInstall recorded this version in a file outside the install directory
-    os.remove(os.getenv("HOME") .. "/.example/versions/" .. ctx.main.version)
-end
-```
-
-### ParseLegacyFile {#parselegacyfile-hook}
-
-| `ctx` field              | Value                                                                                  |
-| ------------------------ | -------------------------------------------------------------------------------------- |
-| `filename`               | The file's name, such as `.example-version`                                            |
-| `filepath`               | The file's full path                                                                   |
-| `getInstalledVersions()` | Despite its name, calls `Available` and returns those versions; it can use the network |
-
-vfox calls these legacy files; mise calls them
-[idiomatic version files](/dev-tools/versions.html#idiomatic-version-files). List
-the file names in `legacyFilenames` in `metadata.lua`, and return
-`{ version = ... }` with the request as written:
-
-```lua [hooks/parse_legacy_file.lua]
-function PLUGIN:ParseLegacyFile(ctx)
-    local file = require("file")
-    local line = file.read(ctx.filepath):match("^%s*([^\r\n]+)")
-    return { version = line and line:match("^(.-)%s*$") }
-end
-```
-
-This parser reads the first line as the request, including channels and
-prereleases, and trims the spaces around it. Adapt it to the file's real format.
-mise splits the returned string on whitespace, so `"1.2.0 1.10.0"` requests
-both versions.
-
-mise reads idiomatic version files only for tools listed in the
-[`idiomatic_version_file_enable_tools`](/configuration/settings.html#idiomatic_version_file_enable_tools)
-setting, so tell users to add your plugin's name to it.
-
-## metadata.lua {#metadata-lua}
-
-`metadata.lua` sets the global `PLUGIN` table with at least `name` and
-`version`; the Lua reference lists [every field](/plugin-lua-modules.html#metadata).
-mise caches what a tool plugin declares there until one of the plugin's Lua
-files changes. Do not probe the host in `metadata.lua`: a shell-out slows down
-many commands, and its cached answer goes stale after an OS upgrade.
-
-### depends {#depends}
-
-`depends` lists tools the plugin needs, by their `mise.toml` names:
-
-```lua [metadata.lua]
-PLUGIN = {
-    name = "example",
-    version = "0.1.0",
-    depends = { "go" },
-}
-```
-
-When the project configures a listed tool, mise installs it before this
-plugin's tool and puts it on `PATH` for the commands the hooks run with
-`cmd.exec`, `os.execute` and `io.popen`. While the tool installs, those
-commands also see `[env]` values marked `tools = true`. `depends` does not
-choose a version or install a tool the project does not configure; an
-unconfigured one can still come from the existing `PATH`. Do not list the
-plugin's own tool.
-
-Users can add more with the [`depends` tool option](/dev-tools/tool-options.html#tool-dependencies);
-mise combines both lists. Backend plugins declare `depends` the same way.
-
-### System dependencies {#system-dependencies}
-
-Plugins that compile from source can list the libraries and build tools they
-need in `systemDependencies`. Before installing, mise checks each one and
-handles anything missing according to the
-[`system_deps`](/configuration/settings.html#system_deps) setting: report it,
-offer to install it, or install it.
-
-```lua [metadata.lua]
-PLUGIN = {
-    name = "example",
-    version = "0.1.0",
-
-    systemDependencies = {
-        -- an executable on PATH, with an optional version constraint
-        { bin = "bison", version = ">=3.0",
-          packages = { brew = "bison", apt = "bison", dnf = "bison" } },
-        { bin = "re2c",
-          packages = { brew = "re2c", apt = "re2c", dnf = "re2c" } },
-
-        -- a library that pkg-config can find
-        { pkgconfig = "libxml-2.0",
-          packages = { brew = "libxml2", apt = "libxml2-dev", dnf = "libxml2-devel" } },
-
-        -- a shared library by soname (Linux). apt renamed this package in the
-        -- 64-bit time_t transition, so list both names, newest first.
-        { sharedlib = "libaio.so.1",
-          packages = { apt = { "libaio1t64", "libaio1" }, dnf = "libaio" } },
-
-        -- any shell command that exits 0 when the dependency is present
-        { command = "xcode-select -p", optional = "macOS command line tools" },
-    },
-}
-```
-
-Each entry sets exactly one check:
-
-| Check       | Passes when                                    | Use for                                    |
-| ----------- | ---------------------------------------------- | ------------------------------------------ |
-| `bin`       | the executable is on `PATH`                    | compilers, build tools, `*-config` scripts |
-| `pkgconfig` | `pkg-config --exists <name>` succeeds          | C libraries that ship a `.pc` file         |
-| `sharedlib` | the dynamic linker can find the soname (Linux) | runtime libraries for prebuilt binaries    |
-| `command`   | the shell command exits `0`                    | anything the other checks cannot express   |
-
-- `version`: a constraint for `bin` and `pkgconfig`, such as `>=3.0`, `>3`,
-  `<=1.2` or `=3.0`; a bare `3.0` means `>=3.0`. mise reads the version from
-  `<bin> --version` or `pkg-config --modversion`, and treats the dependency as
-  satisfied when it cannot read one.
-- `optional`: a short reason, such as `"wxWidgets GUI"`. A missing optional
-  dependency prints one line and never prompts or fails the install.
-- `packages`: the package that provides the dependency, for each package
-  manager that has one. Keys are any package manager mise knows, such as
-  `brew`, `brew-cask`, `apt`, `dnf`, `zypper`, `pacman`, `aur`, `apk`, `nix`,
-  `choco`, `flatpak`, `flatpak-user`, `macports`, `mas`, `scoop`, `snap`,
-  `winget`, or an installed package manager plugin's name. mise uses the first
-  available manager that has an entry. For a list of names, `apt` installs the
-  first one it offers, and the other managers use the first entry.
-
-A passing check is enough: mise does not care how the dependency was installed,
-and uses `packages` only to install what is missing.
-
-## Tool options {#tool-options}
-
-`ctx.options` holds the tool's options from `mise.toml` in `PreInstall`,
-`PostInstall`, `EnvKeys` and `MiseInstallSatisfied`. `Available` and
-`PreUninstall` do not receive them. mise keeps `os`, `depends`, `install_env`,
-`lazy`, `lazy_bins` and `auto_update` to itself; every other option reaches the
-hooks, including `postinstall` and `minimum_release_age`, which mise also acts
-on.
-
-```toml [mise.toml]
-[tools]
-example = { version = "1.10.0", bundled = false, channels = ["stable", "beta"] }
-```
-
-Arrays and tables stay structured, and values inside them keep their TOML types.
-Top-level booleans and numbers arrive as strings, so `bundled = false` arrives as
-`"false"`, which is truthy in Lua. Compare strings explicitly and convert
-numbers with `tonumber`:
-
-```lua [hooks/pre_install.lua]
-function PLUGIN:PreInstall(ctx)
-    local bundled = ctx.options.bundled == "true"
-    for _, channel in ipairs(ctx.options.channels or {}) do
-        -- channels is a Lua list
+    -- Add npm global modules to PATH
+    local npm_global_path = mainPath .. "/lib/node_modules/.bin"
+    if os_type == "Windows" then
+        npm_global_path = mainPath .. "/node_modules/.bin"
     end
-    -- ...
+
+    table.insert(env_vars, {
+        key = "PATH",
+        value = npm_global_path
+    })
+
+    return env_vars
 end
 ```
 
-The install, environment and uninstall hooks, and the commands they run, also
-see each option as an environment variable named `MISE_TOOL_OPTS__` and the key
-in uppercase, such as `MISE_TOOL_OPTS__BUNDLED`. Arrays and tables appear there
-in TOML syntax. Prefer `ctx.options` in Lua, and use the variables in the
-commands a hook runs. See [Plugins](/plugins.html#tool-options) for how users
-set options.
+### PostInstall Hook Example
 
-## Testing {#testing-your-plugin}
+```lua
+-- hooks/post_install.lua
+function PLUGIN:PostInstall(ctx)
+    local sdkInfo = ctx.sdkInfo['nodejs']
+    local path = sdkInfo.path
+    -- Set executable permissions on Unix systems
+    if RUNTIME.osType ~= "Windows" then
+        os.execute("chmod +x " .. path .. "/bin/*")
+    end
 
-Run the [Quick start](#quick-start) commands in a separate test project, under
-a plugin name that does not replace a tool you use.
+    -- Create npm cache directory
+    local npm_cache_dir = path .. "/.npm"
+    os.execute("mkdir -p " .. npm_cache_dir)
 
-To test a version file, use another empty project with no `[tools]` entry for
-the tool, so that the file decides the version:
+    -- Configure npm to use local cache
+    local npm_cmd = path .. "/bin/npm"
+    if RUNTIME.osType == "Windows" then
+        npm_cmd = path .. "/npm.cmd"
+    end
 
-```toml [mise.toml]
-[settings]
-idiomatic_version_file_enable_tools = ["example"]
+    os.execute(npm_cmd .. " config set cache " .. npm_cache_dir)
+    os.execute(npm_cmd .. " config set prefix " .. path)
+end
 ```
 
-Write a request to `.example-version`, run `mise install`, and check
-`mise exec -- example --version`. `mise use example` writes a `[tools]` entry, so
-it does not test the version file.
+### Legacy File Support
 
-When a hook fails, run the command again with debug output. When a cached
-version list or environment hides an edit to a hook, clear the tool's cache:
+```lua
+-- hooks/parse_legacy_file.lua
+function PLUGIN:ParseLegacyFile(ctx)
+    local filename = ctx.filename
+    local filepath = ctx.filepath
+    local file = require("file")
 
-```sh
-MISE_DEBUG=1 mise install example@1.10.0
-mise cache clear example
+    -- Read file content
+    local content = file.read(filepath)
+    if not content then
+        error("Failed to read " .. filepath)
+    end
+
+    -- Parse version from different file formats
+    local version = nil
+
+    if filename == ".nvmrc" then
+        -- .nvmrc can contain version with or without 'v' prefix
+        version = content:match("v?([%d%.]+)")
+    elseif filename == ".node-version" then
+        -- .node-version typically contains just the version number
+        version = content:match("([%d%.]+)")
+    end
+
+    -- Remove any whitespace
+    if version then
+        version = version:gsub("%s+", "")
+    end
+
+    return {
+        version = version
+    }
+end
 ```
 
-Before you publish, test version listing, an install, the executable and the
-environment on every OS you support, plus an unsupported platform, a missing
-checksum, a path with spaces and, if you support them, version files. See
-[Publishing plugins](/plugin-publishing.html#testing-before-publication) for an
-isolated test setup.
+## Testing Your Plugin
 
-## Common mistakes {#common-mistakes}
+### Local Development
 
-- Matching a file name with `line:match(filename)`. `.` and `-` are pattern
-  characters; compare strings with `==`, as `find_checksum` does.
-- Continuing with `sha256 = nil` after a checksum request fails. Raise an error
-  instead.
-- Reading a boolean option with `if ctx.options.flag then`. Top-level booleans
-  arrive as strings, so `"false"` is true; compare with `== "true"`.
-- Stripping more than a documented prefix from versions. Removing `-beta.1` or
-  turning `lts/*` into digits changes the request; treat versions as opaque
-  strings and do not sort them with a SemVer parser.
-- Changing user-wide configuration from `PostInstall`, such as
-  `npm config set`. Return environment variables from `EnvKeys` instead.
-- Expecting a Lua table to cache data between commands. Each mise command
-  starts a new Lua runtime; mise caches version lists and environments itself.
-  See [cache behavior](/cache-behavior.html).
-- Logging tokens or a response body that contains secrets to explain a failed
-  request.
+```bash
+# Link your plugin for development
+mise plugin link my-tool /path/to/my-tool-plugin
 
-## Differences from vfox {#differences-from-vfox}
+# Test listing versions
+mise ls-remote my-tool
 
-- mise never calls `PreUse`. Return environment variables from `EnvKeys`, and
-  resolve version requests in `Available`.
-- mise installs only the main download from `PreInstall` and ignores
-  `addition` entries. Install extra components in `PostInstall`, or declare
-  them as tool dependencies.
-- mise does not read `minRuntimeVersion`.
-- mise ignores `note` in the results of `Available` and `PreInstall`.
-- `ctx.args` is always empty.
-- `ctx:getInstalledVersions()` in `ParseLegacyFile` calls `Available` instead
-  of listing installed versions.
-- `rolling` and `checksum` in `Available`, `attestation` in `PreInstall`,
-  `ctx.options`, `MiseInstallSatisfied`, `PLUGIN.depends` and
-  `systemDependencies` are mise additions that the vfox CLI ignores.
-- The [`mise.cache`](/plugin-lua-modules.html#cache-module) module is a mise
-  addition that the vfox CLI doesn't have.
+# Test installation
+mise install my-tool@1.0.0
 
-To publish the plugin, see [Publishing plugins](/plugin-publishing.html).
+# Test environment setup
+mise use my-tool@1.0.0
+my-tool --version
+
+# Test legacy file parsing (if applicable)
+echo "2.0.0" > .my-tool-version
+mise use my-tool
+```
+
+If you're using the template repository, you can run the included tests:
+
+```bash
+# Run linting
+mise run lint
+
+# Run tests
+mise run test
+```
+
+### Debug Mode
+
+Use debug mode to see detailed plugin execution:
+
+```bash
+mise --debug install nodejs@20.0.0
+```
+
+### Plugin Test Script
+
+Create a comprehensive test script:
+
+```bash
+#!/bin/bash
+# test/test.sh
+set -e
+
+echo "Testing nodejs plugin..."
+
+# Install the plugin
+mise plugin install nodejs .
+
+# Test basic functionality
+mise install nodejs@18.18.0
+mise use nodejs@18.18.0
+
+# Verify installation
+node --version | grep "18.18.0"
+npm --version
+
+# Test legacy file support
+echo "20.0.0" > .nvmrc
+mise use nodejs
+node --version | grep "20.0.0"
+
+# Clean up
+rm -f .nvmrc
+mise plugin remove nodejs
+
+echo "All tests passed!"
+```
+
+## Best Practices
+
+### Error Handling
+
+Always provide meaningful error messages:
+
+```lua
+function PLUGIN:Available(ctx)
+    local http = require("http")
+    local resp, err = http.get({
+        url = "https://api.example.com/versions"
+    })
+
+    if err ~= nil then
+        error("Failed to fetch versions from API: " .. err)
+    end
+
+    if resp.status_code ~= 200 then
+        error("API returned status " .. resp.status_code .. ": " .. resp.body)
+    end
+
+    -- Process response...
+end
+```
+
+### Platform Detection
+
+Handle different operating systems properly using the RUNTIME object:
+
+```lua
+-- lib/platform.lua
+local M = {}
+
+function M.is_windows()
+    return RUNTIME.osType == "Windows"
+end
+
+function M.get_exe_extension()
+    return M.is_windows() and ".exe" or ""
+end
+
+function M.get_path_separator()
+    return M.is_windows() and "\\" or "/"
+end
+
+return M
+```
+
+**Note:** The `RUNTIME` object is automatically available in all plugin hooks and provides:
+
+- `RUNTIME.osType`: Operating system type ("Windows", "Linux", "Darwin")
+- `RUNTIME.archType`: Architecture ("amd64", "arm64", "386", etc.)
+- `RUNTIME.envType`: libc environment type (`"gnu"` on glibc Linux, `"musl"` on musl Linux, `nil` on Windows/macOS and undetected systems)
+- `RUNTIME.version`: vfox runtime version
+- `RUNTIME.pluginDirPath`: Plugin directory path
+
+### Version Normalization
+
+Normalize versions consistently:
+
+```lua
+local function normalize_version(version)
+    -- Remove 'v' prefix if present
+    version = version:gsub("^v", "")
+
+    -- Remove pre-release suffixes
+    version = version:gsub("%-.*", "")
+
+    return version
+end
+```
+
+### Caching
+
+Cache expensive operations:
+
+```lua
+-- Cache versions for 12 hours
+local cache = {}
+local cache_ttl = 12 * 60 * 60  -- 12 hours in seconds
+
+function PLUGIN:Available(ctx)
+    local now = os.time()
+
+    -- Check cache first
+    if cache.versions and cache.timestamp and (now - cache.timestamp) < cache_ttl then
+        return cache.versions
+    end
+
+    -- Fetch fresh data
+    local versions = fetch_versions_from_api()
+
+    -- Update cache
+    cache.versions = versions
+    cache.timestamp = now
+
+    return versions
+end
+```
+
+## Advanced Features
+
+### Conditional Installation
+
+Different installation logic based on platform or version:
+
+```lua
+function PLUGIN:PreInstall(ctx)
+    local version = ctx.version
+
+    -- Different logic for different platforms using RUNTIME object
+    if RUNTIME.osType == "Windows" then
+        -- Windows-specific installation
+        return install_windows(version)
+    elseif RUNTIME.osType == "Darwin" then
+        -- macOS-specific installation
+        return install_macos(version)
+    else
+        -- Linux installation
+        return install_linux(version)
+    end
+end
+```
+
+### Source Compilation
+
+For plugins that need to compile from source:
+
+```lua
+-- hooks/post_install.lua
+function PLUGIN:PostInstall(ctx)
+    local sdkInfo = ctx.sdkInfo['tool-name']
+    local path = sdkInfo.path
+    local version = sdkInfo.version
+
+    -- Change to source directory
+    local build_dir = path .. "/src"
+
+    -- Configure build
+    local configure_result = os.execute("cd " .. build_dir .. " && ./configure --prefix=" .. path)
+    if configure_result ~= 0 then
+        error("Configure failed")
+    end
+
+    -- Compile
+    local make_result = os.execute("cd " .. build_dir .. " && make -j$(nproc)")
+    if make_result ~= 0 then
+        error("Compilation failed")
+    end
+
+    -- Install
+    local install_result = os.execute("cd " .. build_dir .. " && make install")
+    if install_result ~= 0 then
+        error("Installation failed")
+    end
+end
+```
+
+### Environment Configuration
+
+Complex environment variable setup:
+
+```lua
+function PLUGIN:EnvKeys(ctx)
+    local mainPath = ctx.path
+    local version = ctx.sdkInfo['tool-name'].version
+
+    local env_vars = {
+        -- Standard environment variables
+        {
+            key = "TOOL_HOME",
+            value = mainPath
+        },
+        {
+            key = "TOOL_VERSION",
+            value = version
+        },
+
+        -- PATH entries
+        {
+            key = "PATH",
+            value = mainPath .. "/bin"
+        },
+        {
+            key = "PATH",
+            value = mainPath .. "/scripts"
+        },
+
+        -- Library paths
+        {
+            key = "LD_LIBRARY_PATH",
+            value = mainPath .. "/lib"
+        },
+        {
+            key = "PKG_CONFIG_PATH",
+            value = mainPath .. "/lib/pkgconfig"
+        }
+    }
+
+    -- Platform-specific additions
+    if RUNTIME.osType == "Darwin" then
+        table.insert(env_vars, {
+            key = "DYLD_LIBRARY_PATH",
+            value = mainPath .. "/lib"
+        })
+    end
+
+    return env_vars
+end
+```
+
+## Next Steps
+
+- [Start with the plugin template](https://github.com/jdx/mise-tool-plugin-template)
+- [Learn about Backend Plugin Development](backend-plugin-development.md)
+- [Explore available Lua modules](plugin-lua-modules.md)
+- [Publishing your plugin](plugin-publishing.md)
+- [View the vfox-nodejs plugin source](https://github.com/version-fox/vfox-nodejs)
