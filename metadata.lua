@@ -3,21 +3,21 @@
 -- Documentation: https://mise.jdx.dev/tool-plugin-development.html#metadata-lua
 
 PLUGIN = { -- luacheck: ignore
-    -- Required: Tool name (lowercase, no spaces)
+    -- Required: Plugin metadata name
     name = "vite-plus",
 
-    -- Required: Plugin version (not the tool version)
-    version = "1.0.0",
+    -- Required: Plugin metadata version
+    version = "2.0.0",
 
-    -- Required: Brief description of the tool
+    -- Optional: Plugin description
     description = "Vite+ - Unified Toolchain for the Web",
 
-    -- Required: Plugin author/maintainer
+    -- Optional: Plugin author
     author = "markmals",
 
-    -- Optional: Repository URL for plugin updates
-    updateUrl = "https://github.com/markmals/mise-vite-plus",
+    -- Optional: License name
+    license = "MIT",
 
-    -- Optional: Minimum mise runtime version required
-    minRuntimeVersion = "0.2.0",
+    -- Optional: Plugin homepage
+    homepage = "https://github.com/markmals/mise-vite-plus",
 }

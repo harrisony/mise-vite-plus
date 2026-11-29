@@ -1,5 +1,106 @@
---- Performs additional setup after Mise downloads and extracts the Vite+ tarball.
+--- Lays out the extracted Vite+ archive the way Vite+ expects an external package
+--- manager to install it, then prepares its JavaScript dependencies.
 --- Documentation: https://mise.jdx.dev/tool-plugin-development.html#postinstall-hook
+---
+--- Safe to run twice: mise reruns it on an existing install when
+--- MiseInstallSatisfied reports the dependencies missing.
+
+local layout = require("layout")
+
+--- Files in a release archive. They all belong next to the binary: `vp` reads
+--- vp-install-lock.yaml, sync-versions/ and toolchain.json from its own directory.
+local ARCHIVE_FILES = { "vp", "vp.exe", "vp-shim.exe", layout.INSTALL_LOCKFILE, "sync-versions", "toolchain.json" }
+
+--- Moves the archive's files from the install root into bin/.
+--- @param path string
+--- @param bin_dir string
+local function place_files(path, bin_dir)
+    local file = require("file")
+    for _, name in ipairs(ARCHIVE_FILES) do
+        local src = file.join_path(path, name)
+        local dest = file.join_path(bin_dir, name)
+        if file.stat(src) then
+            if file.stat(dest) then
+                file.remove(dest, { recursive = true })
+            end
+            file.move(src, dest)
+        end
+    end
+end
+
+--- Creates the vpx and vpr multicall aliases. The binary picks its behaviour from argv[0].
+--- @param bin_dir string
+--- @param binary string
+local function create_aliases(bin_dir, binary)
+    local file = require("file")
+    for _, alias in ipairs({ "vpx", "vpr" }) do
+        if RUNTIME.osType == "windows" then
+            local dest = file.join_path(bin_dir, alias .. ".exe")
+            if not file.exists(dest) then
+                os.execute('copy "' .. file.join_path(bin_dir, binary) .. '" "' .. dest .. '"')
+            end
+        else
+            local dest = file.join_path(bin_dir, alias)
+            if not file.stat(dest) then
+                file.symlink(binary, dest)
+            end
+        end
+    end
+end
+
+--- Installs the JS CLI next to the binary with Vite+'s own installer: its pinned
+--- Node.js and pnpm, a frozen install of vp-install-lock.yaml, and its completion
+--- receipt. Running the official installer's handoff (VP_SELF_SETUP_SHELL=sh)
+--- against a throwaway VP_HOME whose `current` points at this install makes it an
+--- in-place setup: dependencies land here, and the throwaway home takes the shims
+--- and settings, so nothing in the user's own Vite+ directories changes.
+--- @param path string
+--- @param binary_path string
+--- @param version string
+local function prepare_bundled_package(path, binary_path, version)
+    local file = require("file")
+    local cmd = require("cmd")
+
+    local base = RUNTIME.cacheDirPath
+    if not base or base == "" then
+        base = path
+    end
+    local staging = file.join_path(base, "setup-" .. version)
+    if file.stat(staging) then
+        file.remove(staging, { recursive = true })
+    end
+    file.mkdir(staging)
+    file.symlink(path, file.join_path(staging, "current"))
+
+    local command = "env -u VP_BIN_DIR -u VP_DATA_DIR -u VP_CACHE_DIR " .. layout.sh_quote(binary_path)
+    local ok, err = pcall(cmd.exec, command, {
+        cwd = path,
+        env = {
+            VP_HOME = staging,
+            VP_SELF_SETUP_SHELL = "sh",
+            VP_SELF_SETUP_NO_MODIFY_PATH = "1",
+            CI = "1",
+        },
+        timeout = 900,
+    })
+    file.remove(staging, { recursive = true })
+    if not ok then
+        error("Vite+ failed to install its JS dependencies:\n" .. tostring(err))
+    end
+
+    -- In-place setup marks the binary as a standalone install. Remove the marker so
+    -- `vp` treats this directory as owned by mise and runs its per-user setup
+    -- (shims, Node.js preferences) on first use, as it does under Homebrew.
+    local marker = file.join_path(layout.bin_dir(path), layout.SELF_SETUP_MARKER)
+    if file.exists(marker) then
+        file.remove(marker)
+    end
+
+    if not layout.has_bundled_package(path) then
+        error("Vite+ setup finished without installing node_modules/vite-plus into " .. path)
+    end
+end
+
 --- @param ctx PostInstallCtx
 function PLUGIN:PostInstall(ctx)
     local platform = require("platform")
@@ -11,117 +112,31 @@ function PLUGIN:PostInstall(ctx)
     local binary = platform.binary_name()
     local is_windows = RUNTIME.osType == "windows"
 
-    -- Step 1: Locate the extracted binary.
-    -- npm tarballs extract with a package/ prefix. Check both locations
-    -- in case Mise strips the prefix.
-    local src_binary
-    local package_path = file.join_path(path, "package", binary)
-    local direct_path = file.join_path(path, binary)
-    if file.exists(package_path) then
-        src_binary = package_path
-    elseif file.exists(direct_path) then
-        src_binary = direct_path
-    else
-        error("Could not find " .. binary .. " in extracted tarball at " .. path)
-    end
+    local bin_dir = layout.bin_dir(path)
+    file.mkdir(bin_dir)
+    place_files(path, bin_dir)
 
-    -- Step 2: Create bin/ directory
-    local bin_dir = file.join_path(path, "bin")
-    os.execute('mkdir -p "' .. bin_dir .. '"')
-
-    -- Step 3: Move binary into bin/ and make executable
-    local dest_binary = file.join_path(bin_dir, binary)
-    local mv_result = os.execute('mv "' .. src_binary .. '" "' .. dest_binary .. '"')
-    if mv_result ~= 0 then
-        error("Failed to move " .. binary .. " to " .. dest_binary)
+    local binary_path = file.join_path(bin_dir, binary)
+    if not file.exists(binary_path) then
+        error("Could not find " .. binary .. " in the extracted archive at " .. path)
     end
     if not is_windows then
-        os.execute('chmod +x "' .. dest_binary .. '"')
+        os.execute("chmod +x " .. layout.sh_quote(binary_path))
     end
+    create_aliases(bin_dir, binary)
 
-    -- On Windows, also copy vp-shim.exe if present
+    -- Windows: Vite+ always deploys its managed layout from the binary on first run.
     if is_windows then
-        local shim_src = file.join_path(path, "package", "vp-shim.exe")
-        if not file.exists(shim_src) then
-            shim_src = file.join_path(path, "vp-shim.exe")
-        end
-        if file.exists(shim_src) then
-            os.execute('copy "' .. shim_src .. '" "' .. file.join_path(bin_dir, "vp-shim.exe") .. '"')
-        end
+        return
     end
 
-    -- Step 4: Create multicall symlinks (vpx, vpr)
-    if is_windows then
-        local vpx_dest = file.join_path(bin_dir, "vpx.exe")
-        local vpr_dest = file.join_path(bin_dir, "vpr.exe")
-        os.execute('copy "' .. dest_binary .. '" "' .. vpx_dest .. '"')
-        os.execute('copy "' .. dest_binary .. '" "' .. vpr_dest .. '"')
-    else
-        os.execute('ln -sf vp "' .. file.join_path(bin_dir, "vpx") .. '"')
-        os.execute('ln -sf vp "' .. file.join_path(bin_dir, "vpr") .. '"')
+    -- Drop the ~/.vite-plus/current link that earlier versions of this plugin created.
+    local installs_dir = path:match("^(.*)/[^/]+$")
+    if layout.remove_legacy_current_link(installs_dir, nil) then
+        print("Removed ~/.vite-plus/current, which an earlier version of this plugin created.")
     end
 
-    -- Step 5: Write wrapper package.json
-    local pkg_json = '{\n'
-        .. '  "name": "vp-global",\n'
-        .. '  "version": "' .. version .. '",\n'
-        .. '  "private": true,\n'
-        .. '  "dependencies": {\n'
-        .. '    "vite-plus": "' .. version .. '"\n'
-        .. '  }\n'
-        .. '}\n'
-    local pkg_file = assert(io.open(file.join_path(path, "package.json"), "w"))
-    pkg_file:write(pkg_json)
-    pkg_file:close()
-
-    -- Step 6: Write .npmrc to bypass publish delay restrictions
-    local npmrc_file = assert(io.open(file.join_path(path, ".npmrc"), "w"))
-    npmrc_file:write("minimum-release-age=0\nmin-release-age=0\n")
-    npmrc_file:close()
-
-    -- Step 7: Run vp install --silent to bootstrap JS dependencies
-    local install_log = file.join_path(path, "install.log")
-    local install_cmd = 'cd "' .. path .. '" && CI=true "' .. dest_binary .. '" install --silent > "' .. install_log .. '" 2>&1'
-    if is_windows then
-        install_cmd = 'cd /d "' .. path .. '" && set CI=true && "' .. dest_binary .. '" install --silent > "' .. install_log .. '" 2>&1'
-    end
-    local install_result = os.execute(install_cmd)
-    if install_result ~= 0 then
-        local log_content = ""
-        local log_fh = io.open(install_log, "r")
-        if log_fh then
-            log_content = log_fh:read("*a")
-            log_fh:close()
-        end
-        error("Failed to install Vite+ JS dependencies. Log:\n" .. log_content)
-    end
-
-    -- Step 8: Create ~/.vite-plus/current symlink
-    local home = os.getenv("HOME") or os.getenv("USERPROFILE")
-    local vp_home = file.join_path(home, ".vite-plus")
-    os.execute('mkdir -p "' .. vp_home .. '"')
-    local current_link = file.join_path(vp_home, "current")
-    if is_windows then
-        os.execute('cmd /c rmdir "' .. current_link .. '" 2>nul')
-        os.execute('cmd /c mklink /J "' .. current_link .. '" "' .. path .. '"')
-    else
-        os.execute('ln -sfn "' .. path .. '" "' .. current_link .. '"')
-    end
-
-    -- Step 9: Run vp env setup --env-only
-    local env_cmd = '"' .. dest_binary .. '" env setup --env-only > /dev/null 2>&1'
-    if is_windows then
-        env_cmd = '"' .. dest_binary .. '" env setup --env-only > nul 2>&1'
-    end
-    local env_result = os.execute(env_cmd)
-    if env_result ~= 0 then
-        -- Warn but don't error — env setup is non-critical for basic operation
-        io.stderr:write("warn: vp env setup --env-only failed (exit code " .. tostring(env_result) .. ")\n")
-    end
-
-    -- Clean up extracted package/ directory if it still exists
-    local package_dir = file.join_path(path, "package")
-    if file.exists(package_dir) then
-        os.execute('rm -rf "' .. package_dir .. '"')
+    if not layout.has_bundled_package(path) then
+        prepare_bundled_package(path, binary_path, version)
     end
 end

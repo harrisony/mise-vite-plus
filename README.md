@@ -34,7 +34,7 @@ vpr build        # Run a project script
 Pin a specific version in a project:
 
 ```bash
-mise use vite-plus@0.1.15
+mise use vite-plus@1.8.0
 ```
 
 List available versions:
@@ -45,12 +45,50 @@ mise ls-remote vite-plus
 
 ## What the plugin does
 
-The plugin replicates the behavior of the official [Vite+ installer](https://vite.plus) as a native mise plugin:
+The plugin installs Vite+ the way Vite+ expects an external package manager to,
+so `vp` behaves as it does after the official installer or Homebrew:
 
-1. **Available** — Fetches all published versions from the npm registry.
-2. **PreInstall** — Resolves the platform-specific npm tarball URL (macOS/Linux, x64/arm64).
-3. **PostInstall** — Extracts the `vp` binary, creates `vpx`/`vpr` multicall symlinks, writes a `package.json` wrapper, runs `vp install --silent` to bootstrap JS dependencies, and sets up the `~/.vite-plus/current` symlink.
-4. **EnvKeys** — Adds `<install-dir>/bin` to `PATH`.
+1. **Available** lists Vite+ releases from 1.0.0 onwards from the npm registry, with release dates.
+2. **PreInstall** downloads the native archive (`vp-<target>.tar.gz`, or `.zip` on Windows) from GitHub Releases. It is verified against the release's `vp-checksums.txt`. This is the same file the official Homebrew tap installs.
+3. **PostInstall** puts `vp`, `vp-install-lock.yaml` and the archive's sidecar files in `bin/` and adds the `vpx` and `vpr` aliases. It then runs Vite+'s own installer to put the matching JS CLI in `node_modules/` next to the binary. That installer uses its pinned Node.js and pnpm and a frozen install of the lockfile.
+4. **EnvKeys** adds `<install-dir>/bin` to `PATH`.
+5. **MiseInstallSatisfied** reports an install whose `node_modules/` is missing, and mise repairs it on the next `mise install`.
+
+With the JS CLI next to the binary, `vp` runs from mise's install directory.
+It never copies itself into its data directory and needs no `current` link.
+
+### First run
+
+The first `vp` command does Vite+'s per-user setup, as it does after any install.
+It asks whether Vite+ should manage Node.js, creates its shims in
+`~/.local/share/vite-plus/bin` and adds them to your shell profile.
+
+- To keep your shell profiles unchanged, set `VP_SELF_SETUP_NO_MODIFY_PATH=1` before the first run.
+- To keep using mise's Node.js, answer no, or run `vp env off`.
+- Vite+'s shims point at the version mise installed. After `mise upgrade`, run `vp` once to repoint them before the old version is pruned.
+- `vp implode` removes Vite+'s own user data (runtimes, settings, shims). `mise uninstall` removes only the install.
+
+### Windows
+
+Vite+ always uses its managed layout on Windows. The plugin installs the binary,
+and on first run `vp` sets itself up in its own directories.
+
+### Download verification
+
+Vite+ releases also carry a GitHub attestation. mise can verify it, but only
+with `MISE_GITHUB_TOKEN` or `GITHUB_TOKEN` set, and without one the install
+fails. It is commented out in `hooks/pre_install.lua`. Uncomment the
+`attestation` table to require it.
+
+### Upgrading from plugin 1.x
+
+Earlier versions of this plugin pointed `~/.vite-plus/current` at a mise install.
+Installing any version now removes that link, and only when it points into
+mise's installs. Uninstalling a version removes the link if it points at that
+version. The rest of `~/.vite-plus` is left alone.
+
+Versions before 1.0.0 are no longer offered. They were published only on npm,
+without release archives.
 
 ## Development
 
@@ -70,7 +108,7 @@ mise plugin link --force vite-plus .
 ### Tasks
 
 ```bash
-mise run test       # Install vite-plus and verify vp/vpx/vpr
+mise run test       # Install vite-plus in an isolated mise and home, check its layout
 mise run lint       # Run all linters (stylua, lua-language-server, actionlint)
 mise run lint-fix   # Auto-fix lint issues
 mise run ci         # Run lint + test
@@ -84,16 +122,19 @@ MISE_DEBUG=1 mise install vite-plus@latest
 
 ## Files
 
-| Path                     | Purpose                                 |
-| ------------------------ | --------------------------------------- |
-| `metadata.lua`           | Plugin metadata (name, version, author) |
-| `hooks/available.lua`    | Fetches versions from npm registry      |
-| `hooks/pre_install.lua`  | Returns platform-specific tarball URL   |
-| `hooks/post_install.lua` | Binary setup, JS bootstrap, symlinks    |
-| `hooks/env_keys.lua`     | Adds `bin/` to `PATH`                   |
-| `lib/platform.lua`       | Platform detection and URL helpers      |
-| `mise-tasks/test`        | Integration test script                 |
-| `hk.pkl`                 | Linting and pre-commit hook config      |
+| Path                               | Purpose                                                         |
+| ---------------------------------- | --------------------------------------------------------------- |
+| `metadata.lua`                     | Plugin metadata (name, version, author)                         |
+| `hooks/available.lua`              | Lists 1.x+ versions from the npm registry                       |
+| `hooks/pre_install.lua`            | Returns the GitHub release archive and its SHA-256              |
+| `hooks/post_install.lua`           | Lays out `bin/`, installs the bundled JS CLI                    |
+| `hooks/env_keys.lua`               | Adds `bin/` to `PATH`                                           |
+| `hooks/mise_install_satisfied.lua` | Reports installs missing their JS CLI                           |
+| `hooks/pre_uninstall.lua`          | Removes a `~/.vite-plus/current` link left by plugin 1.x        |
+| `lib/platform.lua`                 | Target triples, release URLs, npm registry                      |
+| `lib/layout.lua`                   | Install layout shared by the hooks                              |
+| `mise-tasks/test`                  | Integration test in an isolated mise and home                   |
+| `hk.pkl`                           | Linting and pre-commit hook config                              |
 
 ## License
 

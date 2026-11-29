@@ -1,77 +1,74 @@
---- Platform detection helper for Vite+ npm packages.
---- Maps Mise's RUNTIME object to Vite+'s npm package naming convention.
+--- Platform helpers for Vite+ release assets.
 ---
---- npm packages follow the pattern:
----   @voidzero-dev/vite-plus-cli-<suffix>
---- where suffix is e.g. "darwin-arm64", "linux-x64-gnu", "win32-x64-msvc"
+--- Since 1.0.0 every Vite+ release publishes native archives on GitHub Releases,
+--- with a `vp-checksums.txt` and GitHub artifact attestations. These are the files
+--- the official Homebrew tap installs (HomebrewFormula/vp.rb upstream):
+---   vp-<target>.tar.gz  (macOS, Linux)
+---   vp-<target>.zip     (Windows)
+--- where target is a Rust target triple such as "aarch64-apple-darwin".
 
 local M = {}
 
---- Returns the OS token used in npm package names.
---- @return string os_token e.g. "darwin", "linux", "win32"
-local function os_token()
+M.GITHUB_OWNER = "voidzero-dev"
+M.GITHUB_REPO = "vite-plus"
+
+--- Returns the Rust target triple for the platform mise is installing for.
+--- @return string target e.g. "aarch64-apple-darwin", "x86_64-unknown-linux-musl"
+function M.target()
+    local arch
+    if RUNTIME.archType == "arm64" then
+        arch = "aarch64"
+    elseif RUNTIME.archType == "amd64" then
+        arch = "x86_64"
+    else
+        error("Unsupported architecture: " .. tostring(RUNTIME.archType))
+    end
+
     local os_type = RUNTIME.osType
     if os_type == "darwin" then
-        return "darwin"
+        return arch .. "-apple-darwin"
     elseif os_type == "linux" then
-        return "linux"
+        return arch .. "-unknown-linux-" .. (RUNTIME.envType or "gnu")
     elseif os_type == "windows" then
-        return "win32"
+        return arch .. "-pc-windows-msvc"
     end
     error("Unsupported operating system: " .. tostring(os_type))
 end
 
---- Returns the architecture token used in npm package names.
---- @return string arch_token e.g. "arm64", "x64"
-local function arch_token()
-    local arch = RUNTIME.archType
-    if arch == "arm64" then
-        return "arm64"
-    elseif arch == "amd64" then
-        return "x64"
-    end
-    error("Unsupported architecture: " .. tostring(arch))
+--- Returns the release asset name for the target platform.
+--- @return string asset e.g. "vp-aarch64-apple-darwin.tar.gz"
+function M.asset_name()
+    local ext = RUNTIME.osType == "windows" and ".zip" or ".tar.gz"
+    return "vp-" .. M.target() .. ext
 end
 
---- Returns the full platform suffix for the npm package name.
---- e.g. "darwin-arm64", "linux-x64-gnu", "win32-x64-msvc"
---- @return string suffix
-function M.suffix()
-    local os = os_token()
-    local arch = arch_token()
-
-    if os == "linux" then
-        local libc = RUNTIME.envType or "gnu"
-        return os .. "-" .. arch .. "-" .. libc
-    elseif os == "win32" then
-        return os .. "-" .. arch .. "-msvc"
-    else
-        return os .. "-" .. arch
-    end
-end
-
---- Returns the scoped npm package name for the CLI binary.
---- e.g. "@voidzero-dev/vite-plus-cli-darwin-arm64"
---- @return string package_name
-function M.package_name()
-    return "@voidzero-dev/vite-plus-cli-" .. M.suffix()
-end
-
---- Returns the full npm registry tarball URL for a given version.
---- @param version string e.g. "0.1.15"
+--- Returns the download URL of a file in a release.
+--- @param version string e.g. "1.8.0"
+--- @param name string asset name
 --- @return string url
-function M.tarball_url(version)
-    local suffix = M.suffix()
-    return "https://registry.npmjs.org/@voidzero-dev/vite-plus-cli-"
-        .. suffix
-        .. "/-/vite-plus-cli-"
-        .. suffix
-        .. "-"
+function M.release_url(version, name)
+    return "https://github.com/"
+        .. M.GITHUB_OWNER
+        .. "/"
+        .. M.GITHUB_REPO
+        .. "/releases/download/v"
         .. version
-        .. ".tgz"
+        .. "/"
+        .. name
 end
 
---- Returns the binary filename for the current platform.
+--- Returns the npm registry base URL, honouring NPM_CONFIG_REGISTRY as the
+--- official installer does. Never ends with a slash.
+--- @return string registry
+function M.registry()
+    local registry = os.getenv("NPM_CONFIG_REGISTRY") or os.getenv("npm_config_registry") or ""
+    if registry == "" then
+        registry = "https://registry.npmjs.org"
+    end
+    return (registry:gsub("/+$", ""))
+end
+
+--- Returns the binary filename for the target platform.
 --- @return string binary_name "vp.exe" on Windows, "vp" otherwise
 function M.binary_name()
     if RUNTIME.osType == "windows" then

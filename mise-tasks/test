@@ -1,46 +1,107 @@
 #!/usr/bin/env bash
-#MISE description="Run plugin tests - install and execute vite-plus"
+#MISE description="Run plugin tests - install vite-plus in an isolated home and check its layout"
 set -euo pipefail
 
-echo "=== Linking plugin ==="
-mise plugin link --force vite-plus .
-mise cache clear
+VERSION="${VP_TEST_VERSION:-1.8.0}"
+PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-echo "=== Installing vite-plus@0.1.15 ==="
-mise install vite-plus@0.1.15
+# Isolated mise, as https://mise.jdx.dev/plugin-publishing.html#automated-testing
+# describes, so the plugin under test cannot replace an installed plugin or change
+# the global config.
+test_dir="$(mktemp -d)"
+trap 'chmod -R u+w "$test_dir" 2>/dev/null; rm -rf "$test_dir"' EXIT
+export MISE_CONFIG_DIR="$test_dir/config"
+export MISE_SYSTEM_CONFIG_DIR="$test_dir/system"
+export MISE_GLOBAL_CONFIG_FILE="$test_dir/global.toml"
+export MISE_DATA_DIR="$test_dir/data"
+export MISE_CACHE_DIR="$test_dir/cache"
+export MISE_STATE_DIR="$test_dir/state"
+export MISE_ENV_CACHE=0
+export MISE_YES=1
+unset MISE_SAFE MISE_DISABLE_BACKENDS
+
+# Those directories isolate mise only. Vite+ itself writes to the user's home, so
+# isolate that too: the checks below look at exactly what a user's home would get.
+export HOME="$test_dir/home"
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_CACHE_HOME="$HOME/.cache"
+export XDG_STATE_HOME="$HOME/.local/state"
+unset VP_HOME VP_BIN_DIR VP_DATA_DIR VP_CACHE_DIR
+export CI=1
+mkdir -p "$HOME" "$test_dir/project"
+cd "$test_dir/project"
+
+fail() {
+    echo "✗ $*"
+    exit 1
+}
+
+echo "=== Linking plugin ==="
+mise plugin link --force vite-plus "$PLUGIN_DIR"
+
+echo "=== Listing versions ==="
+versions=$(mise ls-remote vite-plus)
+echo "$versions" | grep -qx "$VERSION" || fail "ls-remote does not list $VERSION"
+if echo "$versions" | grep -q '^0\.'; then fail "ls-remote lists pre-1.0 versions"; fi
+echo "✓ ls-remote lists $VERSION and no pre-1.0 versions"
+
+echo "=== Installing vite-plus@$VERSION ==="
+mise use "vite-plus@$VERSION"
+install_dir="$(mise where vite-plus)"
+
+echo "=== Checking the install layout ==="
+[ -x "$install_dir/bin/vp" ] || fail "bin/vp missing"
+[ -f "$install_dir/bin/vp-install-lock.yaml" ] || fail "bin/vp-install-lock.yaml missing"
+[ -f "$install_dir/node_modules/vite-plus/dist/bin.js" ] || fail "bundled JS CLI missing"
+[ -f "$install_dir/node_modules/.vp-install-complete" ] || fail "frozen-install receipt missing"
+[ ! -e "$install_dir/bin/.vp-setup-complete" ] || fail "install is marked as a standalone install"
+[ ! -e "$HOME/.vite-plus" ] || fail "install created ~/.vite-plus"
+[ ! -e "$XDG_DATA_HOME/vite-plus" ] || fail "install wrote to the user's Vite+ data directory"
+echo "✓ bundled layout, nothing written outside the install directory"
+
+echo "=== Checking EnvKeys ==="
+mise env --json | grep -q "$install_dir/bin" || fail "PATH does not include $install_dir/bin"
+echo "✓ EnvKeys puts bin/ on PATH"
 
 echo "=== Testing vp --version ==="
-output=$(mise exec "vite-plus@0.1.15" -- vp --version)
-echo "vp output: $output"
+output=$(mise exec -- vp --version 2>&1)
+echo "$output"
+echo "$output" | grep -q "$VERSION" || fail "expected $VERSION in vp --version"
+echo "✓ vp --version"
 
-if echo "$output" | grep -q '0.1.15'; then
-    echo "✓ vp --version passed"
-else
-    echo "✗ vp --version failed: expected 0.1.15 in output"
-    exit 1
+echo "=== Checking first-run setup ==="
+data_dir="$XDG_DATA_HOME/vite-plus"
+[ ! -e "$data_dir/current" ] || fail "first run created a current link (vp deployed a copy of itself)"
+[ ! -e "$data_dir/$VERSION" ] || fail "first run copied vp into $data_dir/$VERSION"
+[ ! -e "$HOME/.vite-plus" ] || fail "first run created ~/.vite-plus"
+if [ -L "$data_dir/bin/vp" ]; then
+    target="$(readlink "$data_dir/bin/vp")"
+    case "$target" in
+        "$install_dir"/*) echo "✓ Vite+ shims point at the mise install ($target)" ;;
+        *) fail "Vite+ shim points elsewhere: $target" ;;
+    esac
 fi
+echo "✓ vp runs from the mise install without a second copy"
 
-echo "=== Testing vpx --help ==="
-vpx_output=$(mise exec "vite-plus@0.1.15" -- vpx --help 2>&1 || true)
-echo "vpx output: $vpx_output"
+echo "=== Testing vpx and vpr ==="
+mise exec -- vpx --help 2>&1 | grep -qi 'usage' || fail "vpx --help"
+mise exec -- vpr --help 2>&1 | grep -qi 'usage' || fail "vpr --help"
+echo "✓ vpx and vpr"
 
-if echo "$vpx_output" | grep -qi 'usage\|vpx\|vite'; then
-    echo "✓ vpx --help passed"
-else
-    echo "✗ vpx --help failed: unexpected output"
-    exit 1
-fi
-
-echo "=== Testing vpr --help ==="
-vpr_output=$(mise exec "vite-plus@0.1.15" -- vpr --help 2>&1 || true)
-echo "vpr output: $vpr_output"
-
-if echo "$vpr_output" | grep -qi 'usage\|vpr\|vite'; then
-    echo "✓ vpr --help passed"
-else
-    echo "✗ vpr --help failed: unexpected output"
-    exit 1
-fi
+echo "=== Reinstall after node_modules is removed ==="
+# Also simulate state left by earlier versions of this plugin: a ~/.vite-plus/current
+# link into mise's installs, next to user data that must survive.
+mkdir -p "$HOME/.vite-plus"
+ln -s "$(dirname "$install_dir")/0.1.15" "$HOME/.vite-plus/current"
+touch "$HOME/.vite-plus/user-data"
+rm -rf "$install_dir/node_modules"
+mise install
+[ -f "$install_dir/node_modules/vite-plus/dist/bin.js" ] || fail "MiseInstallSatisfied did not repair the install"
+echo "✓ missing dependencies are repaired"
+[ ! -L "$HOME/.vite-plus/current" ] || fail "legacy ~/.vite-plus/current link was not removed"
+[ -f "$HOME/.vite-plus/user-data" ] || fail "migration removed other files in ~/.vite-plus"
+echo "✓ legacy ~/.vite-plus/current link removed, other files kept"
 
 echo ""
 echo "✓ All tests passed"
