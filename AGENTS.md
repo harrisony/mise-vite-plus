@@ -43,6 +43,8 @@ Rules that follow from this:
 
 - Do not create `~/.vite-plus/current` or any other `current` link. With one present, `vp` uses the legacy single-root layout.
 - Do not run `vp env setup` or `vp install` during install. The first `vp` run does the user setup.
+- Keep `VP_SELF_SETUP_NO_MODIFY_PATH=1` in `EnvKeys`. Without it, the first run puts Vite+'s shim directory first in the user's shell profile. Those shims link to the version that ran setup, so they override every folder's mise config.
+- `EnvKeys` sets `VP_NODE_MANAGER=no` and `VP_PM_MANAGER=no` so that Vite+ prefers the Node.js and package manager mise provides.
 - On Windows, Vite+ always uses its managed layout. The plugin installs only the binary there.
 - Only 1.0.0 and later have GitHub release archives. Earlier versions are not supported.
 

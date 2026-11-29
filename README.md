@@ -57,16 +57,31 @@ so `vp` behaves as it does after the official installer or Homebrew:
 With the JS CLI next to the binary, `vp` runs from mise's install directory.
 It never copies itself into its data directory and needs no `current` link.
 
-### First run
+### First run, and each folder
 
-The first `vp` command does Vite+'s per-user setup, as it does after any install.
-It asks whether Vite+ should manage Node.js, creates its shims in
-`~/.local/share/vite-plus/bin` and adds them to your shell profile.
+mise owns `PATH`, so in each folder you get the `vp` that folder's mise config
+selects. `EnvKeys` sets three variables, which only Vite+ reads:
 
-- To keep your shell profiles unchanged, set `VP_SELF_SETUP_NO_MODIFY_PATH=1` before the first run.
-- To keep using mise's Node.js, answer no, or run `vp env off`.
-- Vite+'s shims point at the version mise installed. After `mise upgrade`, run `vp` once to repoint them before the old version is pruned.
-- `vp implode` removes Vite+'s own user data (runtimes, settings, shims). `mise uninstall` removes only the install.
+- `VP_SELF_SETUP_NO_MODIFY_PATH=1`: the first `vp` command still does Vite+'s per-user setup, but leaves your shell profiles alone. If Vite+ put its own shim directory first in your profile, every folder would get the version that ran setup.
+- `VP_NODE_MANAGER=no` and `VP_PM_MANAGER=no`: Vite+ uses the Node.js and package manager mise provides in a folder, and falls back to its own managed versions where mise has none. Run `vp env on` to prefer Vite+'s managed versions instead.
+
+Use `mise activate` (PATH mode). In shims mode, mise's `node` shim is on `PATH`
+in every folder and fails where no Node.js is configured, so Vite+ cannot fall
+back to its own. Set a global Node.js (`mise use -g node@lts`) if you use shims.
+
+You do not need `node_modules/.bin` on `PATH`. `vp` already hands project commands
+to the project's own `vite-plus`, and that directory's `vp` would shadow this one.
+
+`vp implode` removes Vite+'s own user data (runtimes, settings, shims).
+`mise uninstall` removes only the install.
+
+#### If Vite+ already edited your shell profile
+
+Plugin commit `1d58d54` did not set these variables. If you ran `vp` with it, your
+shell profiles source `~/.config/vite-plus/env`, which puts
+`~/.local/share/vite-plus/bin` ahead of mise. Delete the
+`. "$HOME/.config/vite-plus/env"` line from `~/.zshrc`, `~/.zshenv`, `~/.profile`
+and similar files. Then open a new shell.
 
 ### Windows
 

@@ -3,6 +3,8 @@
 set -euo pipefail
 
 VERSION="${VP_TEST_VERSION:-1.8.0}"
+OLD_VERSION="${VP_TEST_OLD_VERSION:-1.7.0}"
+NODE_VERSION="${VP_TEST_NODE_VERSION:-22}"
 PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Isolated mise, as https://mise.jdx.dev/plugin-publishing.html#automated-testing
@@ -18,6 +20,7 @@ export MISE_CACHE_DIR="$test_dir/cache"
 export MISE_STATE_DIR="$test_dir/state"
 export MISE_ENV_CACHE=0
 export MISE_YES=1
+export MISE_TRUSTED_CONFIG_PATHS="$test_dir"
 unset MISE_SAFE MISE_DISABLE_BACKENDS
 
 # Those directories isolate mise only. Vite+ itself writes to the user's home, so
@@ -84,6 +87,14 @@ if [ -L "$data_dir/bin/vp" ]; then
 fi
 echo "✓ vp runs from the mise install without a second copy"
 
+echo "=== Checking first run left the shell alone ==="
+for f in .profile .bash_profile .bashrc .zshenv .zshrc; do
+    [ ! -e "$HOME/$f" ] || fail "first run wrote ~/$f"
+done
+grep -q '"nodeShimMode": *"system_first"' "$XDG_CONFIG_HOME/vite-plus/config.json" ||
+    fail "first run did not save system-first Node.js mode"
+echo "✓ no shell profile edits; Vite+ prefers the tools mise provides"
+
 echo "=== Testing vpx and vpr ==="
 mise exec -- vpx --help 2>&1 | grep -qi 'usage' || fail "vpx --help"
 mise exec -- vpr --help 2>&1 | grep -qi 'usage' || fail "vpr --help"
@@ -102,6 +113,28 @@ echo "✓ missing dependencies are repaired"
 [ ! -L "$HOME/.vite-plus/current" ] || fail "legacy ~/.vite-plus/current link was not removed"
 [ -f "$HOME/.vite-plus/user-data" ] || fail "migration removed other files in ~/.vite-plus"
 echo "✓ legacy ~/.vite-plus/current link removed, other files kept"
+
+echo "=== Folders: each gets the vp and node its mise config selects ==="
+# As `mise activate` does on cd: PATH comes from the folder's mise config only.
+in_folder() {
+    local dir="$1"
+    shift
+    (cd "$dir" && PATH="$base_path" && eval "$(mise env -s bash)" && "$@")
+}
+base_path="$(dirname "$(command -v mise)"):/usr/bin:/bin:/usr/sbin:/sbin"
+mise use -g "vite-plus@$VERSION" >/dev/null
+mkdir -p "$test_dir/old" "$test_dir/withnode" "$test_dir/plain"
+(cd "$test_dir/old" && mise use "vite-plus@$OLD_VERSION" >/dev/null)
+(cd "$test_dir/withnode" && mise use "node@$NODE_VERSION" >/dev/null)
+for d in withnode plain; do
+    printf '{ "name": "%s", "private": true, "scripts": { "v": "node --version" } }\n' "$d" >"$test_dir/$d/package.json"
+done
+in_folder "$test_dir/old" vp --version 2>&1 | grep -q "$OLD_VERSION" || fail "old/ does not get vite-plus@$OLD_VERSION"
+in_folder "$test_dir/plain" vp --version 2>&1 | grep -q "$VERSION" || fail "plain/ does not get the global vite-plus@$VERSION"
+echo "✓ vp follows the folder's mise config"
+in_folder "$test_dir/withnode" vpr v 2>&1 | grep -q "^v$NODE_VERSION\." || fail "withnode/ scripts do not run on mise's node $NODE_VERSION"
+in_folder "$test_dir/plain" vpr v 2>&1 | grep -qE '^v[0-9]+\.' || fail "plain/ scripts have no node"
+echo "✓ scripts use mise's node where configured, Vite+'s managed node elsewhere"
 
 echo ""
 echo "✓ All tests passed"
